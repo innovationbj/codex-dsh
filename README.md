@@ -4,6 +4,16 @@
 
 **默认关闭委派，授权项目与日志目录均为空。** 下载仓库、跑测试或查看面板均不会开启付费委派。
 
+## 让个人 Codex 安装
+
+在要使用的个人电脑上打开本地 Codex，把这一句发给它即可。
+
+> 请按 https://github.com/innovationbj/codex-dsh 的 INSTALL.md 在这台个人电脑上安装配置，并做离线验收。
+
+[安装指南](INSTALL.md)包含 Windows 与 WSL、Linux、重复安装、离线验收和日常用法。Codex 会先装好能离线使用的部分。准备使用付费委派时，只需明确允许外发的个人项目，并在本机安全配置个人密钥。不要把密钥粘贴到聊天里。
+
+[日常指令示例](INSTALL.md#日常使用) · [更新与停用](INSTALL.md#更新与停用)
+
 | 组件 | 功能 |
 | --- | --- |
 | [bj-codex-dsh](bj-codex-dsh/SKILL.md) | 根据额度和重置时间判断分工，限制任务累计费用，保留可续做的候选，独立验收。 |
@@ -25,13 +35,14 @@ python3 -B bj-ai-monitor/server.py --demo
 
 ## 查看自己的用量
 
-在个人电脑上运行 `python3 -B bj-ai-monitor/server.py --local`，或在装有 WSL 的 Windows 电脑上双击 `start.bat`。首次没有账本时显示空状态。按[面板说明](bj-ai-monitor/README.md)单独指定个人日志目录。查看费用不要求启用委派。
+打开个人 Codex 创建的“BJ Monitor”入口。首次没有账本时显示空状态。按[面板说明](bj-ai-monitor/README.md)单独指定个人日志目录。查看费用不要求启用委派。
+
+下面是 Linux 或 WSL 的命令示例。若使用 Windows 原生 Codex，把 `SKILL` 换成安装时记录的 Linux 映射路径。
 
 ```bash
-# 只打印本月和累计汇总，方便按需复盘
-python3 -B bj-ai-monitor/server.py --local --summary
-# 检查仓库内的默认配置
-python3 -B bj-codex-dsh/scripts/bj.py status
+SKILL="$HOME/.agents/skills/bj-codex-dsh"
+python3 -B bj-ai-monitor/server.py --local --summary --policy "$SKILL/policy.json"
+python3 -B "$SKILL/scripts/bj.py" status
 ```
 
 ## 使用 Skill 前
@@ -43,7 +54,7 @@ python3 -B bj-codex-dsh/scripts/bj.py status
 
 ## Windows 与 WSL 配合
 
-如果 Codex 桌面端运行在 Windows，而 dsh 在 WSL，面板、账本和委派脚本都在同一个 WSL 发行版中运行。面板可读取 WSL 的 `~/.codex/skills/bj-codex-dsh/policy.json`。若使用 Windows 目录里的 Skill，请将那份 `policy.json` 的 `/mnt/c/...` 路径传给面板的 `--policy` 参数。项目目录也要使用 WSL 能识别的绝对路径。只维护一份生效的个人配置。
+Codex 可以在 Windows 上发现 Skill，Python、dsh 和账本在同一个 WSL 发行版中运行。请按[安装指南](INSTALL.md)生成使用同一份个人配置的启动入口。使用自定义路径时，直接双击仓库内的通用 `start.bat` 可能会读到默认配置。
 
 ## 验证
 
