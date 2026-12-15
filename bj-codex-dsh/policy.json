@@ -1,16 +1,44 @@
 {
   "enabled": false,
   "projects": {},
-  "monthly_cny": 50.0,
-  "per_run_cny": 1.0,
+  "mode": "auto",
+  "codex_roots": [],
+  "independent_dsh_roots": [],
+  "fresh_minutes": 45,
+  "planned_minutes": 120,
+  "reset_grace_minutes": 15,
+  "monthly_cny": 50,
+  "per_run_cny": 1,
   "max_seconds": 360,
   "max_steps": 36,
   "input_bytes": 262144,
   "model": "deepseek-flash",
   "price_date": "2026-12-15",
   "cny_per_million": {
-    "peak": {"cache": 0.04, "input": 2.0, "output": 8.0},
-    "off_peak": {"cache": 0.02, "input": 1.0, "output": 4.0}
+    "peak": {
+      "cache": 0.04,
+      "input": 2,
+      "output": 8
+    },
+    "off_peak": {
+      "cache": 0.02,
+      "input": 1,
+      "output": 4
+    }
   },
-  "off_peak_dates": []
+  "off_peak_dates": [],
+  "task_cny": 2,
+  "max_attempts": 4,
+  "independent_pro_cny_per_million": {
+    "peak": {
+      "cache": 0.3,
+      "input": 9,
+      "output": 27
+    },
+    "off_peak": {
+      "cache": 0.15,
+      "input": 4.5,
+      "output": 13.5
+    }
+  }
 }

@@ -13,6 +13,7 @@ import time
 import uuid
 
 import monitor
+import quota
 import worker
 from worker import require
 
@@ -39,7 +40,10 @@ def project(cfg, name):
 
 def check_limits(cfg):
     require(cfg["model"] == "deepseek-flash", "仅支持 deepseek-flash 的计价")
-    for key in ("monthly_cny", "per_run_cny", "max_seconds", "max_steps", "input_bytes"):
+    require(isinstance(cfg["codex_roots"], list) and
+            all(isinstance(p, str) for p in cfg["codex_roots"]), "请配置个人日志目录列表")
+    for key in ("monthly_cny", "per_run_cny", "task_cny", "max_attempts", "max_seconds",
+                "max_steps", "input_bytes", "fresh_minutes", "reset_grace_minutes"):
         val = cfg[key]
         require(type(val) in (int, float) and math.isfinite(val) and val > 0, "预算与运行限制须为正数")
         if not key.endswith("cny"):
@@ -64,30 +68,65 @@ def reserve(db, cfg, job, retry):
         require(not db.execute("SELECT 1 FROM attempts WHERE cny IS NULL").fetchone(),
                 "有运行中或费用待核的任务，暂停新委派")
         spent = monitor.month_spend(db, stamp[:7])["known_cny"]
-        require(spent + cfg["per_run_cny"] <= cfg["monthly_cny"] + 1e-9, "本月可用预算不足以预留本次费用")
+        remaining = cfg["task_cny"]
         if retry:
             key = retry
             t = monitor.task(db, key)
+            history = monitor.attempts(db, key)
             require(t["project"] == job["project"] and t["purpose"] == job["purpose"]
-                    and t["size"] == job.get("size") and t["route"] == "dsh" and not t["result"] and len(monitor.attempts(db, key)) == 1,
-                    "仅允许同项目同用途的未结任务再试一次")
-            n = 2
+                    and t["size"] == job.get("size") and t["route"] == "dsh" and not t["result"] and history,
+                    "只能续做同项目同用途同规模的未结任务")
+            last = history[-1]
+            require(len(history) < cfg["max_attempts"], "已达到任务尝试上限")
+            require(last["status"] not in ("stalled", "invalid_output")
+                    and not last["metrics"].get("unchanged"), "未取得进展或候选越界，请接管")
+            require(last["status"] == "done" or last["metrics"].get("checkpoint"),
+                    "未留下可验证的候选，请接管，避免从头付费")
+            if len(history) > 1:
+                previous = {r["metrics"].get("checkpoint") for r in history[:-1]}
+                require(last["metrics"].get("checkpoint")
+                        and last["metrics"]["checkpoint"] not in previous, "多次执行没有新成果，请接管")
+            remaining -= sum(r["cny"] for r in history)
+            n = len(history) + 1
         else:
             key = new_task(db, job["project"], job["purpose"], "dsh", job["reason"], job.get("size"))
             n = 1
-        db.execute("INSERT INTO attempts(task,n,started,model,effort,status) VALUES(?,?,?,?,?,?)",
-                   (key, n, stamp, cfg["model"], job.get("effort", "low"), "running"))
+        require(remaining > 1e-9, "任务累计费用已达到上限")
+        monthly = cfg["monthly_cny"] - spent
+        require(monthly >= min(remaining, cfg["per_run_cny"]) - 1e-9 and monthly > 1e-9,
+                "本月可用预算不足以预留本次费用")
+        db.execute("INSERT INTO attempts(task,n,started,model,effort,status,metrics) VALUES(?,?,?,?,?,?,?)",
+                   (key, n, stamp, cfg["model"], job.get("effort", "low"), "running",
+                    json.dumps({"ceiling_cny": round(min(monthly, remaining), 9)})))
     return key, n
 
 
-def dispatch(db, cfg, job, files, retry, binary, secret):
+def dispatch(db, cfg, job, files, retry, binary, secret, decision=None):
+    decision = decision or quota.routing(cfg)
+    require(decision["allow"], "未满足付费委派条件，请由 Codex 处理")
+    source_hash = worker.fingerprint(files)
+    scope_hash = worker.fingerprint({name: b"w" if name in job["write"] else b"r" for name in files})
+    resume = None
+    if retry:
+        require(re.fullmatch("[0-9a-f]{16}", retry), "任务编号不合法")
+        runs = monitor.attempts(db, retry)
+        require(runs and all(r["cny"] is not None for r in runs), "请先核对任务与费用")
+        last = runs[-1]
+        prior = last["metrics"]
+        require(prior.get("base_hash") == source_hash and prior.get("scope_hash") == scope_hash,
+                "读写范围或源文件已变化，请接管")
+        if prior.get("checkpoint"):
+            folder = HOME / "proposals" / f"{retry}-{last['n']}" / "files"
+            resume = worker.restore(folder, job, files, prior["checkpoint"], cfg["input_bytes"] * 2)
     key, n = reserve(db, cfg, job, retry)
     out = HOME / "proposals" / f"{key}-{n}"
     started = time.monotonic()
-    m = dict(started=0, tools=0, tool_errors=0, steps=[], files=0, price_date=cfg["price_date"])
+    m = monitor.attempts(db, key)[-1]["metrics"]
+    m.update(started=0, tools=0, tool_errors=0, steps=[], files=0, price_date=cfg["price_date"],
+             route=decision, base_hash=source_hash, scope_hash=scope_hash, resumed=resume is not None)
     status, answer = "interrupted", ""
     try:
-        status, answer = worker.launch(job, cfg, files, out, binary, secret, m)
+        status, answer = worker.launch(job, cfg, files, out, binary, secret, m, resume)
     except OSError:
         status = "environment_error"
     finally:
@@ -101,15 +140,21 @@ def dispatch(db, cfg, job, files, retry, binary, secret):
                        (status, seconds, json.dumps(m), cny, key, n))
     emit(dict(task=key, attempt=n, status=status, verification="pending", seconds=seconds,
               estimated_cny=cny, steps=m["started"], tools=m["tools"],
-              proposal=str(out) if status == "done" and m["files"] else None, answer=answer))
+              proposal=str(out) if status == "done" and m["files"] else None,
+              checkpoint=bool(m.get("checkpoint")), resumed=m["resumed"],
+              allocation=decision["reason"], answer=answer))
     return 0 if status == "done" else 2
 
 
 def arguments():
     cli = argparse.ArgumentParser(description="个人项目分工、验收与用量账本")
     cmd = cli.add_subparsers(dest="action", required=True)
-    cmd.add_parser("preview", help="检查 stdin 中的任务，不读项目文件，不写账本")
-    cmd.add_parser("run", help="仅已启用且授权的项目可派发").add_argument("--retry", metavar="TASK")
+    for name in ("status", "preview", "run"):
+        p = cmd.add_parser(name)
+        p.add_argument("--mode", choices=quota.MODES)
+        p.add_argument("--minutes", type=int, help="本次预计还要工作多少分钟")
+        if name == "run":
+            p.add_argument("--retry", metavar="TASK")
     local = cmd.add_parser("local", help="登记由 Codex 直接完成的对照任务")
     local.add_argument("project")
     local.add_argument("--size", type=worker.size_label)
@@ -143,17 +188,24 @@ def main():
     args = arguments()
     action = args.action
     cfg = json.loads(POLICY.read_text(encoding="utf-8"))
-    if action in ("preview", "run"):
+    if action in ("status", "preview", "run"):
+        check_limits(cfg)
+        decision = quota.routing(cfg, args.mode, args.minutes)
+        if action == "status":
+            emit(dict(enabled=cfg["enabled"], **decision))
+            return 0
         job = json.load(sys.stdin)
         names = worker.validate(job)
-        check_limits(cfg)
         if action == "preview":
             emit(dict(enabled=cfg["enabled"], registered=job["project"] in cfg["projects"],
                       purpose=job["purpose"], mode="workspace-write" if job["write"] else "read-only",
                       files=len(names), writes=len(job["write"]), effort=job.get("effort", "low"),
-                      reservation_cny=cfg["per_run_cny"], sent=False))
+                      reservation_cny=cfg["per_run_cny"], routing=decision, sent=False))
             return 0
         root = project(cfg, job["project"])
+        if not decision["allow"]:
+            emit(dict(status="codex", reason=decision["reason"], sent=False))
+            return 0
         binary = shutil.which("dsh")
         secret = os.getenv("BJ_DSH_PERSONAL_KEY", "").strip()
         require(sys.platform == "linux" and binary and secret, "需要 Linux/WSL、dsh 和个人专用密钥环境")
@@ -165,7 +217,7 @@ def main():
         project(cfg, args.project)
     with contextlib.closing(monitor.connect(HOME, readonly)) as db:
         if action == "run":
-            return dispatch(db, cfg, job, files, args.retry, binary, secret)
+            return dispatch(db, cfg, job, files, args.retry, binary, secret, decision)
         if action == "report":
             data = monitor.report(db, args.since, args.project, args.details, args.size)
             if args.json or args.details:

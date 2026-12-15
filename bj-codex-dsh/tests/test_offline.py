@@ -34,7 +34,7 @@ class Offline(unittest.TestCase):
         self.db = monitor.connect(self.home)
         self.addCleanup(self.db.close)
         self.policy = self.root / "fake-policy.json"
-        self.cfg.update(enabled=True, projects={"demo": str(self.project)})
+        self.cfg.update(enabled=True, mode="eco", projects={"demo": str(self.project)})
         self.policy.write_text(json.dumps(self.cfg), encoding="utf-8")
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
@@ -66,6 +66,30 @@ class Offline(unittest.TestCase):
             bj.project(self.cfg, "company")
         with self.assertRaises(ValueError):
             bj.project(dict(self.cfg, projects={"demo": str(self.root)}), "demo")
+
+    def test_auto_never_sends_without_quota(self):
+        cfg = dict(self.cfg, mode="auto")
+        self.policy.write_text(json.dumps(cfg), encoding="utf-8")
+        with patch.object(worker, "launch") as start:
+            self.assertFalse(self.cli("status")["allow"])
+            self.assertEqual(self.cli("run")["status"], "codex")
+            start.assert_not_called()
+        self.assertEqual(monitor.report(self.db)["total"]["tasks"], 0)
+
+    def test_task_cumulative_budget(self):
+        key, _ = bj.reserve(self.db, self.cfg, SAMPLE, None)
+        with self.db:
+            self.db.execute("UPDATE attempts SET status='done' WHERE task=?", (key,))
+        self.cli("settle", key, "1", "1.60")
+        bj.reserve(self.db, self.cfg, SAMPLE, key)
+        latest = monitor.attempts(self.db, key)[-1]
+        self.assertAlmostEqual(latest["metrics"]["ceiling_cny"], .4)
+        self.cli("settle", key, "2", "0.40", "--confirmed-stopped")
+        with self.db:
+            self.db.execute("UPDATE attempts SET metrics=? WHERE n=2",
+                            (json.dumps({"checkpoint": "new"}),))
+        with self.assertRaisesRegex(ValueError, "累计"):
+            bj.reserve(self.db, self.cfg, SAMPLE, key)
 
     def test_sensitive_names_and_readonly(self):
         for name in ("/tmp/test", "../a", "dir/../a", ".env.local", "x/.git/config",
@@ -103,6 +127,10 @@ class Offline(unittest.TestCase):
             bj.reserve(self.db, dict(self.cfg, monthly_cny=1.1), SAMPLE, None)
         with self.assertRaises(ValueError):
             self.cli("close", key, "accepted")
+        with self.assertRaisesRegex(ValueError, "从头付费"):
+            bj.reserve(self.db, self.cfg, SAMPLE, key)
+        with self.db:
+            self.db.execute("UPDATE attempts SET status='done' WHERE task=?", (key,))
         self.assertEqual(bj.reserve(self.db, self.cfg, SAMPLE, key), (key, 2))
         self.cli("settle", key, "2", "0.2", "--confirmed-stopped")
         with self.assertRaises(ValueError):
@@ -223,9 +251,53 @@ class Offline(unittest.TestCase):
             self.assertNotIn(forbidden, json.dumps(report))
 
     @unittest.skipUnless(sys.platform == "linux", "Linux / WSL subprocess checks")
+    def test_checkpoint_retry_and_stall(self):
+        first = self.mock_dispatch("normal")
+        self.assertTrue(first["checkpoint"])
+        binary = str(self.root / "fake-worker")
+
+        def again(mode):
+            job = dict(SAMPLE, goal=mode)
+            files = worker.snapshot(self.project, job, 128)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                bj.dispatch(self.db, self.cfg, job, files, first["task"], binary, "dummy")
+            return json.loads(buf.getvalue())
+
+        expanded = dict(SAMPLE, read=[], write=["base.txt", "answer.txt"])
+        with self.assertRaisesRegex(ValueError, "读写范围"):
+            bj.dispatch(self.db, self.cfg, expanded, worker.snapshot(self.project, expanded, 128),
+                        first["task"], binary, "dummy")
+        stored = Path(first["proposal"]) / "files/answer.txt"
+        stored.write_text("tamper")
+        with self.assertRaisesRegex(ValueError, "候选已变化"):
+            again("resume")
+        stored.write_text("42")
+        second = again("resume")
+        self.assertTrue(second["resumed"])
+        self.assertEqual((Path(second["proposal"]) / "files/answer.txt").read_text(), "43")
+        third = again("resume")
+        self.assertEqual(third["attempt"], 3)
+        with self.assertRaisesRegex(ValueError, "进展"):
+            again("resume")
+        self.assertFalse((self.project / "answer.txt").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux / WSL subprocess checks")
+    def test_soft_limit_and_partial_result(self):
+        self.assertEqual(self.mock_dispatch("progress", per_run_cny=.0001)["status"], "done")
+        result = self.mock_dispatch("partial", per_run_cny=.0001, task_cny=.0002)
+        self.assertEqual(result["status"], "cost_limit")
+        self.assertTrue(result["checkpoint"])
+        self.assertIsNone(result["proposal"])
+        self.assertIsNone(result["estimated_cny"])
+        with self.assertRaisesRegex(ValueError, "待核"):
+            bj.reserve(self.db, self.cfg, SAMPLE, None)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux / WSL subprocess checks")
     def test_worker_failures(self):
         for mode, status, config in [
-            ("bad", "invalid_output", {}), ("empty", "bad_stream", {}),
+            ("bare_success", "cost_limit", {"per_run_cny": .0001}),
+            ("errors", "stalled", {}), ("bad", "invalid_output", {}), ("empty", "bad_stream", {}),
             ("missing", "missing_usage", {}), ("stuck", "timeout", {"max_seconds": 1}),
             ("too_many", "step_limit", {"max_steps": 1}),
             ("spend", "cost_limit", {"per_run_cny": 0.0001}),
@@ -255,9 +327,23 @@ send(type="status", phase="step_start")
 send(type="thinking", text="NOT-FOR-LOG")
 send(type="tool_call", tool="test", input="NOT-FOR-LOG")
 if "too_many" in prompt: send(type="status", phase="step_start")
+if "bare_success" in prompt: send(type="tool_result", status="success")
+if "errors" in prompt:
+    for _ in range(3): send(type="tool_result", status="error")
+if "partial" in prompt: Path("answer.txt").write_text("42")
+if "progress" in prompt:
+    Path("answer.txt").write_text("42")
+    send(type="tool_result", status="success")
 send(type="status", phase="step_end", usage=None if "missing" in prompt else
      dict(inputTokens=1000,cacheReadTokens=3000,outputTokens=100))
-Path("answer.txt").write_text("42")
+if "bare_success" in prompt or "spend" in prompt:
+    send(type="final", text="no files")
+    sys.exit(0)
+if "resume" in prompt:
+    assert Path("answer.txt").read_text() in ("42", "43")
+    Path("answer.txt").write_text("43")
+else:
+    Path("answer.txt").write_text("42")
 if "bad" in prompt: Path("unapproved.txt").write_text("extra")
 if "empty" not in prompt: send(type="final", text="summary")
 '''

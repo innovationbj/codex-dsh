@@ -1,3 +1,3 @@
 interface:
   display_name: "BJ Codex × DeepSeek"
-  short_description: "为个人开发分配 Codex 与 DeepSeek 的工作，独立验收并按用途复盘成本"
+  short_description: "优先使用 Codex 额度，按需委派 DeepSeek 并在本地核对费用"

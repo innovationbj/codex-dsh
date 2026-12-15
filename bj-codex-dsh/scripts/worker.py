@@ -107,6 +107,30 @@ def collect(work, job, before, output, limit):
     return len(changed)
 
 
+def fingerprint(files):
+    # Only digests enter the ledger. Include absent files and path identity.
+    pairs = sorted((name, hashlib.sha256(data).hexdigest() if data is not None else None)
+                   for name, data in files.items())
+    return hashlib.sha256(json.dumps(pairs).encode()).hexdigest()
+
+
+def restore(directory, job, original, expected, limit):
+    # Only restore approved writes, with the exact content that passed collection.
+    require(directory.is_dir() and not directory.is_symlink(), "候选目录不可用")
+    candidate = dict(original)
+    for name in job["write"]:
+        path = safe_path(directory, name)
+        if path.exists():
+            require(path.is_file() and path.stat().st_nlink == 1, "候选文件类型异常")
+            with path.open("rb") as f:
+                data = f.read(limit + 1)
+            limit -= len(data)
+            require(limit >= 0, "候选文件过大")
+            candidate[name] = data
+    require(fingerprint(candidate) == expected, "候选已变化，停止续做")
+    return candidate
+
+
 def step_cost(usage, cfg, now):
     if not isinstance(usage, dict):
         return None
@@ -121,7 +145,7 @@ def step_cost(usage, cfg, now):
     return dict(cache=counts[0], input=counts[1], output=counts[2], period=period, cny=round(cost, 9))
 
 
-def read_stream(proc, cfg, metrics, start):
+def read_stream(proc, cfg, metrics, start, progress=None):
     lines = queue.Queue(maxsize=128)
     stopped = threading.Event()
 
@@ -137,6 +161,10 @@ def read_stream(proc, cfg, metrics, start):
     remaining = lambda: max(0, start + cfg["max_seconds"] - time.monotonic())
     final = ""
     seen_session = False
+    errors = 0
+    spent = 0.0
+    review_at = cfg["per_run_cny"]
+    ceiling = metrics.get("ceiling_cny", cfg["per_run_cny"])
     try:
         while True:
             if not remaining():
@@ -152,10 +180,19 @@ def read_stream(proc, cfg, metrics, start):
                 if seen_session:
                     return "bad_stream", ""
                 seen_session = bool(event.get("sessionId"))
+                if seen_session:
+                    metrics["session_hash"] = hashlib.sha256(str(event["sessionId"]).encode()).hexdigest()
             elif kind == "tool_call":
                 metrics["tools"] += 1
-            elif kind == "tool_result" and event.get("status") == "error":
-                metrics["tool_errors"] += 1
+            elif kind == "tool_result":
+                if event.get("status") == "error":
+                    metrics["tool_errors"] += 1
+                    errors += 1
+                    if errors >= 3:
+                        return "stalled", ""
+                else:
+                    metrics["tool_ok"] = metrics.get("tool_ok", 0) + 1
+                    errors = 0
             elif kind == "status":
                 if event.get("phase") == "step_start":
                     metrics["started"] += 1
@@ -166,8 +203,15 @@ def read_stream(proc, cfg, metrics, start):
                     metrics["steps"].append(sample)
                     if sample is None:
                         return "missing_usage", ""
-                    if sum(s["cny"] for s in metrics["steps"]) >= cfg["per_run_cny"]:
+                    spent += sample["cny"]
+                    if spent >= ceiling:
                         return "cost_limit", ""
+                    if spent >= review_at:
+                        # Each extension requires a *new* in-scope change.
+                        if errors or not progress or not progress():
+                            return "cost_limit", ""
+                        review_at = spent + cfg["per_run_cny"] / 2
+                        metrics["extensions"] = metrics.get("extensions", 0) + 1
             elif kind == "final" and isinstance(event.get("text"), str):
                 final = event["text"].strip()[:2400]
         metrics["exit"] = proc.wait(timeout=remaining())
@@ -191,13 +235,13 @@ def read_stream(proc, cfg, metrics, start):
         proc.wait()
 
 
-def launch(job, cfg, files, out, binary, key, metrics):
+def launch(job, cfg, files, out, binary, key, metrics, resumed=None):
     mode = "workspace-write" if job["write"] else "read-only"
     with tempfile.TemporaryDirectory(prefix="bj-work-") as folder:
         base = Path(folder)
         work = base / "work"
         work.mkdir()
-        for name, data in files.items():
+        for name, data in (resumed or files).items():
             target = work / name
             target.parent.mkdir(exist_ok=True, parents=True)
             if data is not None:
@@ -214,8 +258,24 @@ def launch(job, cfg, files, out, binary, key, metrics):
                   "不要联网、读凭据、安装依赖、操作 Git、另派任务或修改验收条件。"
                   "文件不足时报告缺口。给出改动或发现的位置、已验证事项及遗留问题，最多 600 字。"
                   "checks 是主控的验收标准。只做当前副本能独立完成的检查。\n"
+                  + ("这是续做。已有候选改动，核对已有内容后仅补全剩余要求。\n" if resumed else "")
                   + json.dumps(job, ensure_ascii=False))
         # Use stdin to keep prompts out of process arguments. Never persist the raw stream.
+        seen = {fingerprint(files), fingerprint(resumed or files)}
+
+        def progress():
+            if not job["write"]:
+                return False
+            try:
+                current = snapshot(work, job, cfg["input_bytes"] * 2)
+                key = fingerprint(current)
+                if key in seen or any(current[name] != files[name] for name in job["read"]):
+                    return False
+                seen.add(key)
+                return True
+            except (OSError, ValueError):
+                return False
+
         with tempfile.TemporaryFile() as stdin:
             stdin.write(prompt.encode("utf-8"))
             stdin.seek(0)
@@ -223,10 +283,19 @@ def launch(job, cfg, files, out, binary, key, metrics):
             proc = subprocess.Popen([binary, "--profile", "headless", "--patch", str(patch), "--json", "-"],
                                     stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     env=env, cwd=work, start_new_session=True)
-            state, answer = read_stream(proc, cfg, metrics, start)
-        if state == "done":
+            state, answer = read_stream(proc, cfg, metrics, start, progress)
+        # Save only validated, in-scope files, including usable partial work.
+        # A checkpoint is never an accepted result.
+        if state == "done" or (job["write"] and state in (
+                "timeout", "step_limit", "cost_limit", "stalled", "worker_failed")):
             try:
-                metrics["files"] = collect(work, job, files, out, cfg["input_bytes"] * 2)
+                limit = cfg["input_bytes"] * 2
+                metrics["files"] = collect(work, job, files, out, limit)
+                if metrics["files"]:
+                    metrics["checkpoint"] = fingerprint(snapshot(work, job, limit))
+                    if resumed and metrics["checkpoint"] == fingerprint(resumed):
+                        metrics["unchanged"] = True
             except (ValueError, OSError):
-                return "invalid_output", ""
+                if state == "done":
+                    return "invalid_output", ""
         return state, answer

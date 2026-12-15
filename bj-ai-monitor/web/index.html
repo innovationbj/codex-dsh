@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>用量与费用 · BJ Monitor</title>
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-2 7M20 4v6h-6"/></symbol>
+    <symbol id="moon" viewBox="0 0 24 24"><path d="M20.7 14A9 9 0 0 1 10 3.3 9 9 0 1 0 20.7 14Z"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4M19 5l-1.4 1.4M5 19l1.4-1.4M19 19l-1.4-1.4"/></symbol>
+    <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h3m4 0h11M3 17h11m4 0h3"/><circle cx="8" cy="7" r="2.3"/><circle cx="16" cy="17" r="2.3"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 11h18m-11 5h2"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="cross" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  </svg>
+  <header><div class="wrap bar">
+    <div class="brand"><img src="/mark.svg" width="32" height="32" alt="">BJ Monitor</div>
+    <span class="badge" id="demo" hidden>演示数据</span>
+    <div class="actions">
+      <span id="sync" role="status">正在读取</span>
+      <button class="icon" id="reload" aria-label="刷新数据" title="刷新数据"><svg><use href="#refresh"/></svg></button>
+      <button class="icon" id="theme" aria-label="切换深浅色" title="切换深浅色"><svg><use href="#moon"/></svg></button>
+      <button class="icon" id="config" aria-label="查看数据源与配置" title="数据源与配置"><svg><use href="#sliders"/></svg></button>
+    </div>
+  </div></header>
+  <main class="wrap">
+    <div class="head">
+      <h1>用量与费用</h1>
+      <button class="indicator" id="mode" title="查看分工依据" hidden></button>
+    </div>
+    <div id="notice" role="alert" hidden></div>
+    <div id="content" hidden>
+      <section class="cards" aria-label="本月消费和 Codex 额度">
+        <article class="bill">
+          <svg class="wave" viewBox="0 0 245 165" preserveAspectRatio="none" aria-hidden="true"></svg>
+          <h2>DeepSeek <span>本月支出</span></h2>
+          <strong id="monthly">—</strong>
+          <div class="bill-meta"><span>今日 <b id="today"></b></span><span id="budget"></span></div>
+          <div class="track"><i id="progress"></i></div>
+        </article>
+        <article class="quota" id="five"><div>
+          <h2>Codex <span>5 小时剩余</span></h2><strong>—</strong><p></p>
+        </div><div class="ring"><svg><use href="#clock"/></svg></div></article>
+        <article class="quota" id="week"><div>
+          <h2>Codex <span>每周剩余</span></h2><strong>—</strong><p></p>
+        </div><div class="ring"><svg><use href="#calendar"/></svg></div></article>
+      </section>
+      <section class="panel trend">
+        <div class="panel-head">
+          <h2>费用趋势</h2>
+          <div class="periods" aria-label="趋势和记录的时间范围" role="group">
+            <button data-days="7" aria-pressed="true">近 7 天</button>
+            <button data-days="30" aria-pressed="false">近 30 天</button>
+            <button data-days="month" aria-pressed="false">本月</button>
+          </div>
+        </div>
+        <div class="chart-body">
+          <div id="plot" aria-label="每日消费，人民币" role="group"></div>
+          <div class="breakdown">
+            <span id="period-label"></span><strong id="total"></strong>
+            <div class="key"><i></i>Skill 委派<b id="delegated"></b></div>
+            <div class="key direct"><i></i>独立使用<b id="direct"></b></div>
+            <div class="counts"><span id="times"></span><span id="pending"></span></div>
+          </div>
+        </div>
+      </section>
+      <section class="panel logs">
+        <div class="panel-head">
+          <h2>调用记录 <span id="count"></span></h2>
+          <div class="filters">
+            <label><select id="project" aria-label="按项目筛选"></select><svg><use href="#down"/></svg></label>
+            <label><select id="purpose" aria-label="按用途筛选"></select><svg><use href="#down"/></svg></label>
+            <label><select id="kind" aria-label="按费用筛选">
+              <option value="">全部费用</option>
+              <option value="estimate">估算</option>
+              <option value="adjusted">已核对</option>
+              <option value="pending">待核</option>
+            </select><svg><use href="#down"/></svg></label>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>时间</th><th>项目</th><th>用途</th><th>模型</th><th>耗时</th><th>费用</th><th>结果</th><th aria-label="详情"></th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div id="empty" hidden></div>
+        <div class="pager" hidden><button id="prev">上一页</button><span id="pages"></span><button id="next">下一页</button></div>
+      </section>
+      <footer><span>按北京时间统计 · 费用含本地估算，以服务商账单为准</span><span id="snapshot"></span></footer>
+    </div>
+  </main>
+  <dialog id="settings" aria-labelledby="modal-title">
+    <div class="panel-head"><h2 id="modal-title">数据源与配置</h2><button class="icon" id="close" aria-label="关闭"><svg><use href="#cross"/></svg></button></div>
+    <div id="info"></div>
+  </dialog>
+</body>
+</html>
