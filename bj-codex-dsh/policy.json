@@ -1,0 +1,16 @@
+{
+  "enabled": false,
+  "projects": {},
+  "monthly_cny": 50.0,
+  "per_run_cny": 1.0,
+  "max_seconds": 360,
+  "max_steps": 36,
+  "input_bytes": 262144,
+  "model": "deepseek-flash",
+  "price_date": "2026-12-15",
+  "cny_per_million": {
+    "peak": {"cache": 0.04, "input": 2.0, "output": 8.0},
+    "off_peak": {"cache": 0.02, "input": 1.0, "output": 4.0}
+  },
+  "off_peak_dates": []
+}

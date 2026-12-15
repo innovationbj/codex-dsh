@@ -1,0 +1,36 @@
+# Personal configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.local.json
+/.codex/
+/.dsh/
+/local/
+
+# Local usage data and candidate changes
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.jsonl
+*.jsonl.zst
+*.jsonl.zstd
+*.log
+proposals/
+sessions/
+archived_sessions/
+
+# Local development
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+node_modules/
+.DS_Store
+Thumbs.db
